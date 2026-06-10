@@ -1,0 +1,56 @@
+# openagent-memory — the service plus its OWN Postgres (pgvector).
+#
+# memory owns this database outright; it is not the logger's shared instance.
+# Both containers attach to the external `openagent-network` (created and owned by
+# openagent-logger per the openagent-os runbook) so memory can reach openagent-infra
+# by container name for /embed.
+
+services:
+  openagent-memory:
+    build:
+      context: .
+      dockerfile: docker/memory/Dockerfile
+    image: openagent-memory:0.1.0
+    container_name: openagent-memory
+    env_file:
+      - .env
+    environment:
+      # Point the app at its own DB container by name.
+      MEMORY_DB_HOST: memory-db
+      MEMORY_DB_PORT: "5432"
+    ports:
+      - "8004:8004"
+    depends_on:
+      memory-db:
+        condition: service_healthy
+    networks:
+      - openagent-network
+    restart: unless-stopped
+
+  memory-db:
+    image: pgvector/pgvector:pg16
+    container_name: openagent-memory-db
+    environment:
+      # Single source of truth: the same MEMORY_DB_* values the app connects with.
+      POSTGRES_USER: ${MEMORY_DB_USER:-openagent_memory}
+      POSTGRES_PASSWORD: ${MEMORY_DB_PASSWORD}
+      POSTGRES_DB: ${MEMORY_DB_NAME:-openagent_memory}
+    volumes:
+      - memory-db-data:/var/lib/postgresql/data
+      # init.sql runs once on first boot: CREATE EXTENSION vector + the turns table.
+      - ./database/init.sql:/docker-entrypoint-initdb.d/openagent-memory-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MEMORY_DB_USER:-openagent_memory} -d ${MEMORY_DB_NAME:-openagent_memory}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - openagent-network
+    restart: unless-stopped
+
+volumes:
+  memory-db-data:
+
+networks:
+  openagent-network:
+    external: true
