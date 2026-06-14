@@ -175,6 +175,12 @@ class Store:
         stmt = (
             select(Turn, score)
             .where(Turn.session_id == session_id)
+            # Apply the similarity floor in SQL, BEFORE the limit, so it never
+            # eats into the top_k budget. If the floor were applied after LIMIT
+            # (in Python), a top_k of nearest rows that all fall below the floor
+            # would return fewer than top_k qualifying rows even when more exist.
+            # similarity >= min_score  ⟺  distance <= 1 - min_score.
+            .where(distance <= (1 - min_score))
             .order_by(distance)
             .limit(top_k)
         )
@@ -184,15 +190,12 @@ class Store:
 
         out: List[Dict[str, Any]] = []
         for turn, sim in rows:
-            sim_f = float(sim)
-            if sim_f < min_score:
-                continue
             out.append(
                 {
                     "id": str(turn.id),
                     "role": turn.role,
                     "content": turn.content,
-                    "score": sim_f,
+                    "score": float(sim),
                     "created_at": turn.created_at.isoformat() if turn.created_at else None,
                 }
             )

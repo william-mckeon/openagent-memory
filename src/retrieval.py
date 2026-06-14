@@ -58,7 +58,17 @@ async def retrieve(
         logger.warning("Retrieve degraded — embedding unavailable: %s", exc)
         return ([], True)
 
-    rows = await store.search(session_id, query_vector, top_k, min_score)
+    # The store call must fail open too: a DB hiccup (connection drop, pool
+    # exhaustion) or an embedding-dimension mismatch (e.g. the embedding model
+    # was swapped for one with a different output size, so pgvector rejects the
+    # query against existing rows) must degrade retrieval, never 500 the hot
+    # /chat path. Retrieval is an enhancement, never a hard dependency.
+    try:
+        rows = await store.search(session_id, query_vector, top_k, min_score)
+    except Exception as exc:  # noqa: BLE001 - hot path must fail open
+        logger.warning("Retrieve degraded — store search failed: %s", exc)
+        return ([], True)
+
     retrieved = [
         RetrievedTurn(
             id=row["id"],

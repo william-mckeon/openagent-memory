@@ -71,7 +71,24 @@ logging.basicConfig(
 )
 logger = logging.getLogger("openagent_memory.api")
 
-TOP_K_DEFAULT = int(os.getenv("MEMORY_TOP_K_DEFAULT", "5"))
+def _bounded_top_k(raw: str) -> int:
+    """Parse MEMORY_TOP_K_DEFAULT, clamped to the same 1..100 range the request
+    schema enforces. The env default path bypasses Pydantic validation, so an
+    out-of-range or non-numeric value (e.g. 0 -> 'LIMIT 0' returns nothing, or a
+    negative value -> SQL error) would otherwise slip through unguarded."""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("MEMORY_TOP_K_DEFAULT=%r is not an integer; using 5", raw)
+        return 5
+    if value < 1 or value > 100:
+        clamped = min(100, max(1, value))
+        logger.warning("MEMORY_TOP_K_DEFAULT=%d out of range 1..100; using %d", value, clamped)
+        return clamped
+    return value
+
+
+TOP_K_DEFAULT = _bounded_top_k(os.getenv("MEMORY_TOP_K_DEFAULT", "5"))
 MIN_SCORE = float(os.getenv("MEMORY_MIN_SCORE", "0.0"))
 EMBED_TIMEOUT = float(os.getenv("MEMORY_EMBED_TIMEOUT", "10.0"))
 EMBED_CONNECT_TIMEOUT = float(os.getenv("MEMORY_EMBED_CONNECT_TIMEOUT", "5.0"))

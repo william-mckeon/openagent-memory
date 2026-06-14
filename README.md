@@ -120,7 +120,7 @@ Rank a session's stored turns against the current query. Authenticated. Always `
 }
 ```
 
-`degraded: true` means retrieval failed open (embedding cold/unreachable/unconfigured); the list is empty and `openagent-api` proceeds with recent turns only.
+`degraded: true` means retrieval failed open somewhere on the hot path — the embedding call (cold/unreachable/unconfigured) **or** the store search (DB error, embedding-dimension mismatch); the list is empty and `openagent-api` proceeds with recent turns only.
 
 ### `GET /health`
 
@@ -200,7 +200,7 @@ Generate the inbound key with `python -c "import secrets; print(secrets.token_he
 | `MEMORY_DB_PORT` | No | `5432` | DB port. |
 | `MEMORY_DB_NAME` | No | `openagent_memory` | DB name. |
 | `MEMORY_TOP_K_DEFAULT` | No | `5` | Default `top_k` when omitted. |
-| `MEMORY_MIN_SCORE` | No | `0.0` | Cosine-similarity floor; candidates below it are dropped. |
+| `MEMORY_MIN_SCORE` | No | `0.0` | Cosine-similarity floor; applied in-database before the `top_k` limit so it never eats into the budget. |
 | `MEMORY_EMBED_TIMEOUT` | No | `10.0` | Read timeout (s) on `/embed` before failing open. |
 | `MEMORY_EMBED_CONNECT_TIMEOUT` | No | `5.0` | Connect timeout (s) to `openagent-infra`. |
 | `MEMORY_PORT` | No | `8004` | Listen port. |
@@ -218,7 +218,7 @@ Generate the inbound key with `python -c "import secrets; print(secrets.token_he
 
 **`openagent-api` builds the final query, not memory.** Prompt assembly is product-layer logic owned by the gateway; memory stays a pure ranking function, which keeps the fail-open path trivial.
 
-**Retrieve fails open; ingest does not.** A failed retrieve degrades answer quality but never blocks `/chat`. A failed ingest, if swallowed, would silently drop a turn from future retrieval — so ingest surfaces a `503` instead, letting the caller react off the user's path.
+**Retrieve fails open; ingest does not.** Any failure on the retrieve hot path — the embedding call or the store search (DB error, dimension mismatch) — degrades answer quality but never blocks `/chat`. A failed ingest, if swallowed, would silently drop a turn from future retrieval — so ingest surfaces a `503` instead, letting the caller react off the user's path.
 
 **No HMAC.** Vectors are derived, regenerable data, not an integrity-verifiable ledger; the transport key is the right amount of auth.
 

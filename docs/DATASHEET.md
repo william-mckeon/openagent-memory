@@ -118,7 +118,7 @@ Rank a session's stored turns against the current query.
 |---|---|---|
 | `retrieved[].score` | float | Cosine similarity (1 − cosine distance), descending. |
 | `retrieved[].created_at` | string\|null | ISO-8601 UTC. |
-| `degraded` | bool | `true` when retrieval failed open (embedding unavailable); list is empty. |
+| `degraded` | bool | `true` when retrieval failed open anywhere on the hot path — the embedding call **or** the store search (DB error, dimension mismatch); list is empty. |
 
 **Errors**
 
@@ -127,7 +127,7 @@ Rank a session's stored turns against the current query.
 | `401` | Missing/invalid `X-API-Key` |
 | `422` | Body fails validation |
 
-An embedding outage is **not** an error here — it returns `200` with `degraded:true`. A successful embed that finds nothing relevant returns `200` with an empty list and `degraded:false`.
+A failure anywhere on the retrieve hot path — an embedding outage **or** a store-search failure (DB hiccup, embedding-dimension mismatch) — is **not** an error here: it returns `200` with `degraded:true`. A successful retrieve that finds nothing relevant returns `200` with an empty list and `degraded:false`.
 
 ### 2.3 GET /health
 
@@ -192,7 +192,7 @@ The memory-owned Postgres (`memory-db`). Async SQLAlchemy 2.0 over psycopg 3 (`p
 
 Indexes: `idx_turns_session (session_id)`; `uq_turns_session_hash (session_id, content_hash)` UNIQUE (backs `ON CONFLICT DO NOTHING` dedupe).
 
-Search: `ORDER BY embedding <=> :q LIMIT :k` filtered by `session_id`, score = `1 - (embedding <=> :q)`, then the `MEMORY_MIN_SCORE` floor is applied.
+Search: filtered by `session_id`, score = `1 - (embedding <=> :q)`. The `MEMORY_MIN_SCORE` floor is applied in-database **before** the limit — `WHERE embedding <=> :q <= 1 - :min_score` is evaluated first, then `ORDER BY embedding <=> :q LIMIT :k`. Flooring before the limit (rather than post-filtering the already-limited rows) keeps the floor from eating into the `top_k` budget.
 
 ---
 
@@ -224,7 +224,7 @@ No per-request in-memory state. **All durable state is in the memory-owned Postg
 |---|---|---|---|
 | Embedder cold/slow | `httpx.TimeoutException` past `MEMORY_EMBED_TIMEOUT` | Retrieve → `200 degraded:true`; Ingest → `503` | `WARNING … embedding unavailable` |
 | Embedder unreachable / `EMBEDDING_MODEL_URL` unset | non-200 / 503 from `/embed` | Same as above | `WARNING … /embed returned HTTP 503` |
-| DB connection lost | `pool_pre_ping` / query error | Ingest → `500`; `/health` → `unhealthy` | store error logged |
+| DB connection lost / dimension mismatch | `pool_pre_ping` / query error in `store.search` | Retrieve → `200 degraded:true` (fails open); Ingest → `500`; `/health` → `unhealthy` | `WARNING … store search failed` |
 | Duplicate ingest | `(session_id, content_hash)` conflict | `201 stored:false duplicate:true` (no-op) | `INFO … duplicate` |
 | Invalid/missing key | `require_api_key` | `401` | `WARNING … invalid X-API-Key` |
 | Malformed body | Pydantic | `422` | — |

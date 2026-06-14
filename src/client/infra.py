@@ -90,6 +90,20 @@ class InfraClient:
 
         if not vectors:
             raise InfraEmbedError("/embed returned no vectors")
+
+        # Guard against a mis-aligned provider response. The count must match the
+        # number of inputs, and for a batch every item must carry a distinct
+        # `index` — otherwise the sort above collapses everything to 0 and we
+        # could silently pair the wrong vector with a turn.
+        expected = 1 if isinstance(inputs, str) else len(inputs)
+        if len(vectors) != expected:
+            raise InfraEmbedError(
+                f"/embed returned {len(vectors)} vectors for {expected} input(s)"
+            )
+        if expected > 1:
+            indices = [d.get("index") for d in data]
+            if any(i is None for i in indices) or len(set(indices)) != expected:
+                raise InfraEmbedError("/embed response indices missing or not distinct")
         return vectors
 
     async def embed_one(self, text: str) -> List[float]:
