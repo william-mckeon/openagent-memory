@@ -88,10 +88,18 @@ user message arrives  (this turn's query)
 
 ### `POST /ingest`
 
-Embed one turn and store its vector. Authenticated (`X-API-Key: MEMORY_API_KEY`).
+Embed one turn and store its vector. Authenticated (`X-API-Key: MEMORY_API_KEY`) **and** HMAC-signed (the body carries a signed envelope — see [Security model](#security-model-summary)).
 
 ```json
-{ "session_id": "cf81...d", "role": "user", "content": "How does the SSE relay work?" }
+{
+  "request_id": "0d4c…",
+  "client_timestamp": "2026-06-14T18:24:01.342000+00:00",
+  "source_service": "openagent-api",
+  "hmac_signature": "<64-char lowercase hex>",
+  "session_id": "cf81...d",
+  "role": "user",
+  "content": "How does the SSE relay work?"
+}
 ```
 
 Returns `201`:
@@ -104,10 +112,18 @@ Re-ingesting identical content within a session is a no-op (`stored:false, dupli
 
 ### `POST /retrieve`
 
-Rank a session's stored turns against the current query. Authenticated. Always `200`.
+Rank a session's stored turns against the current query. Authenticated and HMAC-signed (same envelope as `/ingest`). Always `200`.
 
 ```json
-{ "session_id": "cf81...d", "query": "and how does that interact with the logger?", "top_k": 5 }
+{
+  "request_id": "9af1…",
+  "client_timestamp": "2026-06-14T18:24:02.108000+00:00",
+  "source_service": "openagent-api",
+  "hmac_signature": "<64-char lowercase hex>",
+  "session_id": "cf81...d",
+  "query": "and how does that interact with the logger?",
+  "top_k": 5
+}
 ```
 
 ```json
@@ -142,16 +158,19 @@ Authenticated. Reports memory's own readiness; embedding reachability is informa
 
 ## Security model (summary)
 
-One new boundary, one reused secret — the same compartmentalized pattern as the rest of the system:
+Two independent inbound secrets, one reused outbound secret — the same compartmentalized pattern as the rest of the system:
 
 ```text
-openagent-api ──MEMORY_API_KEY──▶ openagent-memory ──INFRA_API_KEY──▶ openagent-infra (/embed)
+openagent-api ──MEMORY_API_KEY + MEMORY_HMAC_SECRET──▶ openagent-memory ──INFRA_API_KEY──▶ openagent-infra (/embed)
 ```
 
-- `MEMORY_API_KEY` — inbound. Validated constant-time on every `/retrieve`, `/ingest`, `/health`.
+- `MEMORY_API_KEY` — inbound transport. Validated constant-time on every `/retrieve`, `/ingest`, `/health`.
+- `MEMORY_HMAC_SECRET` — inbound integrity. A **second, independent** secret. Every `/retrieve` and `/ingest` body carries a signed envelope (`request_id`, `client_timestamp`, `source_service`, `session_id`, `hmac_signature`); memory verifies the HMAC-SHA256 signature constant-time and checks `client_timestamp` against a replay/freshness window (`MEMORY_REPLAY_WINDOW_SECONDS`, default 300s). An invalid signature or stale timestamp returns `401` (generic `Invalid or missing signature`; the specific reason is logged server-side only). Memory **refuses to boot without both** secrets.
 - `INFRA_API_KEY` — outbound. The **same value** `openagent-infra` accepts as its `API_KEY` (it shares one caller key across server-side callers today, a path its datasheet anticipates for "a retrieval layer embedding queries via `/embed`").
 
-No HMAC: memory is not an append-only, offline-re-verifiable ledger like the logger, so payload signing would buy nothing. A memory compromise exposes only `MEMORY_API_KEY` and `INFRA_API_KEY` — it cannot reach the frontend boundary, the logger, or the provider.
+The signature is HMAC-SHA256 over a six-field canonical string — `{request_id}|{client_timestamp}|{operation}|{source_service}|{session_id}|{payload_hash}` — where `operation` is `ingest` or `retrieve` and `payload_hash` covers `{role, content}` (ingest) or `{query}` plus `{top_k}` when present (retrieve). It matches `openagent-api/src/client/memory.py` byte-for-byte. `/health` and `/` have no body to sign and stay transport-key only.
+
+This **reverses the earlier transport-key-only stance**: the api → memory boundary now uses the same signed-boundary discipline as api → logger. A leaked `MEMORY_API_KEY` alone can no longer forge or tamper an ingest/retrieve request — an attacker would also need `MEMORY_HMAC_SECRET`. A memory compromise exposes `MEMORY_API_KEY`, `MEMORY_HMAC_SECRET`, and `INFRA_API_KEY` — it cannot reach the frontend boundary, the logger, or the provider.
 
 ---
 
@@ -170,7 +189,7 @@ No HMAC: memory is not an append-only, offline-re-verifiable ledger like the log
 ```bash
 git clone https://github.com/william-mckeon/openagent-memory.git
 cd openagent-memory
-cp .env.example .env        # fill MEMORY_API_KEY, INFRA_API_KEY, OPENAGENT_INFRA_URL, MEMORY_DB_PASSWORD
+cp .env.example .env        # fill MEMORY_API_KEY, MEMORY_HMAC_SECRET, INFRA_API_KEY, OPENAGENT_INFRA_URL, MEMORY_DB_PASSWORD
 docker compose up -d --build
 ```
 
@@ -182,7 +201,7 @@ Verify:
 curl -H "X-API-Key: <MEMORY_API_KEY>" http://localhost:8004/health
 ```
 
-Generate the inbound key with `python -c "import secrets; print(secrets.token_hex(32))"`. `INFRA_API_KEY` is copied from `openagent-infra`'s `.env` (its `API_KEY`). Retrieval only returns results when `openagent-infra`'s `EMBEDDING_MODEL_URL` is configured; without it, `/retrieve` still answers `200` but always `degraded: true`.
+Generate each inbound secret with `python -c "import secrets; print(secrets.token_hex(32))"` — `MEMORY_API_KEY` and `MEMORY_HMAC_SECRET` are independent values, and both must match what `openagent-api` is configured to send. `INFRA_API_KEY` is copied from `openagent-infra`'s `.env` (its `API_KEY`). Retrieval only returns results when `openagent-infra`'s `EMBEDDING_MODEL_URL` is configured; without it, `/retrieve` still answers `200` but always `degraded: true`.
 
 ---
 
@@ -190,7 +209,9 @@ Generate the inbound key with `python -c "import secrets; print(secrets.token_he
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `MEMORY_API_KEY` | Yes | — | Inbound secret. Refuses to start if unset. |
+| `MEMORY_API_KEY` | Yes | — | Inbound transport secret (`X-API-Key`). Refuses to start if unset. |
+| `MEMORY_HMAC_SECRET` | Yes | — | Inbound HMAC secret for the signed envelope on `/retrieve` and `/ingest`. Independent of `MEMORY_API_KEY`. Refuses to start if unset. |
+| `MEMORY_REPLAY_WINDOW_SECONDS` | No | `300` | Max allowed skew (s) between `client_timestamp` and server time before a signed request is rejected `401`. |
 | `INFRA_API_KEY` | Yes | — | Outbound secret to `openagent-infra`. Must match its `API_KEY`. |
 | `OPENAGENT_INFRA_URL` | Yes | — | Base URL of `openagent-infra`. No trailing slash. |
 | `MEMORY_DATABASE_URL` | No | — | Full async URL; if set, the components below are ignored. |
@@ -220,7 +241,7 @@ Generate the inbound key with `python -c "import secrets; print(secrets.token_he
 
 **Retrieve fails open; ingest does not.** Any failure on the retrieve hot path — the embedding call or the store search (DB error, dimension mismatch) — degrades answer quality but never blocks `/chat`. A failed ingest, if swallowed, would silently drop a turn from future retrieval — so ingest surfaces a `503` instead, letting the caller react off the user's path.
 
-**No HMAC.** Vectors are derived, regenerable data, not an integrity-verifiable ledger; the transport key is the right amount of auth.
+**HMAC integrity on the inbound boundary.** This reverses an earlier transport-key-only stance. A second, independent secret (`MEMORY_HMAC_SECRET`) signs an envelope over every `/retrieve` and `/ingest` body, with a replay/freshness window on `client_timestamp`. A leaked transport key alone can no longer forge or tamper a request, and the api → memory boundary now uses the same signed-boundary discipline as api → logger — one integrity model across the system rather than two.
 
 ---
 

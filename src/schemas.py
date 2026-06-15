@@ -11,6 +11,7 @@ retrieved turns and assembles the final query. These models reflect that split:
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -18,12 +19,27 @@ from pydantic import BaseModel, Field
 Role = Literal["user", "assistant"]
 
 
-class IngestRequest(BaseModel):
+class SignedEnvelope(BaseModel):
+    """Fields every signed request carries so memory can verify HMAC integrity
+    and replay-freshness. The caller (openagent-api) signs an envelope built
+    from these plus the operation-specific payload; see src/security.py.
+    """
+
+    request_id: str = Field(..., min_length=1, max_length=128)
+    client_timestamp: datetime
+    source_service: str = Field(..., min_length=1, max_length=64)
+    hmac_signature: str = Field(..., min_length=64, max_length=64)
+
+
+class IngestRequest(SignedEnvelope):
     """A single turn to embed and store.
 
     Called twice per /chat turn by openagent-api: once with the user input and
     once with the assistant output. Both pieces of text are already computed by
     openagent-api for the logger's conversation_capture, so ingest reuses them.
+
+    The signed payload subset is {role, content}; the envelope fields above are
+    signed alongside it (see security.compute_signature).
     """
 
     session_id: str = Field(..., min_length=1, max_length=128)
@@ -39,8 +55,12 @@ class IngestResponse(BaseModel):
     id: Optional[str] = None
 
 
-class RetrieveRequest(BaseModel):
-    """Ask for the top-k stored turns most relevant to `query`, within a session."""
+class RetrieveRequest(SignedEnvelope):
+    """Ask for the top-k stored turns most relevant to `query`, within a session.
+
+    The signed payload subset is {query} plus {top_k} when top_k is not None;
+    the envelope fields are signed alongside it (see security.compute_signature).
+    """
 
     session_id: str = Field(..., min_length=1, max_length=128)
     query: str = Field(..., min_length=1)

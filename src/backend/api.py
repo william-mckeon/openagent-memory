@@ -105,8 +105,10 @@ store: Store | None = None
 async def lifespan(app: FastAPI):
     global infra_client, store
 
-    # Configure inbound auth first — refuse to serve without a key.
+    # Configure inbound auth first — refuse to serve without BOTH the transport
+    # key and the HMAC integrity secret (compartmentalized, like the logger).
     security.configure(_require("MEMORY_API_KEY"))
+    security.configure_hmac(_require("MEMORY_HMAC_SECRET"))
 
     infra_client = InfraClient(
         base_url=_require("OPENAGENT_INFRA_URL"),
@@ -161,6 +163,18 @@ async def ingest(req: IngestRequest, _: None = Depends(security.require_api_key)
     """
     assert infra_client is not None and store is not None  # set in lifespan
 
+    # Verify the HMAC envelope before doing any work. The signed payload subset
+    # is {role, content} — MUST match openagent-api/src/client/memory.py.
+    security.enforce(
+        operation="ingest",
+        request_id=req.request_id,
+        client_timestamp=req.client_timestamp,
+        source_service=req.source_service,
+        session_id=req.session_id,
+        payload={"role": req.role, "content": req.content},
+        signature=req.hmac_signature,
+    )
+
     try:
         vector = await infra_client.embed_one(req.content)
     except InfraEmbedError as exc:
@@ -198,6 +212,22 @@ async def retrieve_endpoint(
     degraded=True so openagent-api proceeds with recent turns only.
     """
     assert infra_client is not None and store is not None  # set in lifespan
+
+    # Verify the HMAC envelope before doing any work. The signed payload subset
+    # is {query} plus {top_k} when present — MUST match
+    # openagent-api/src/client/memory.py.
+    retrieve_payload: dict = {"query": req.query}
+    if req.top_k is not None:
+        retrieve_payload["top_k"] = req.top_k
+    security.enforce(
+        operation="retrieve",
+        request_id=req.request_id,
+        client_timestamp=req.client_timestamp,
+        source_service=req.source_service,
+        session_id=req.session_id,
+        payload=retrieve_payload,
+        signature=req.hmac_signature,
+    )
 
     top_k = req.top_k if req.top_k is not None else TOP_K_DEFAULT
     retrieved, degraded = await retrieve(
